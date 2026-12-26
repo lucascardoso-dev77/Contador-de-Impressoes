@@ -22,6 +22,7 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDateEdit, QDialog,
     QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
+    QInputDialog,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QSpinBox,
     QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -32,6 +33,17 @@ APP_NAME = "ContadorImpressao"
 OID_SYS_DESCR = "1.3.6.1.2.1.1.1.0"
 OID_HR_DEVICE_DESCR = "1.3.6.1.2.1.25.3.2.1.3.1"
 OID_PAGE_COUNT = "1.3.6.1.2.1.43.10.2.1.4"  # prtMarkerLifeCount (Printer-MIB)
+_HP = "1.3.6.1.4.1.11.2.3.9.4.2.1.4.1.2"  # HP-LASERJET-COMMON-MIB
+COUNTERS = {  # nome na tela -> OID ("" = padrão)
+    "Padrão (Printer-MIB)": "",
+    "HP - total de páginas": _HP + ".5.0",
+    "HP - páginas preto e branco": _HP + ".6.0",
+    "HP - páginas coloridas": _HP + ".7.0",
+}
+
+
+def counter_name(oid: str) -> str:
+    return next((n for n, o in COUNTERS.items() if o == oid), oid)
 
 
 class SnmpError(Exception):
@@ -147,7 +159,14 @@ def _parse_response(data: bytes, req_id: int):
     return _decode_oid(oid_raw), value
 
 
-def read_page_count(ip, community="public", version="2c", timeout=2.0, port=161) -> int:
+def read_page_count(ip, community="public", version="2c", timeout=2.0, port=161,
+                    counter="") -> int:
+    if counter:  # contador escolhido pelo usuário: nunca cai no padrão em silêncio
+        oid, value = snmp_request(ip, counter, community, version,
+                                  timeout=timeout, port=port)
+        if oid != counter or not isinstance(value, int):
+            raise SnmpError("a impressora não tem o contador escolhido")
+        return value
     oid, value = snmp_request(ip, OID_PAGE_COUNT, community, version,
                               next_=True, timeout=timeout, port=port)
     if not oid.startswith(OID_PAGE_COUNT + ".") or not isinstance(value, int):
@@ -199,6 +218,12 @@ class Database:
                 taken_at TEXT NOT NULL, pages INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
         """)
+        for table in ("printers", "readings"):  # atualiza bancos de versões anteriores
+            columns = [r[1] for r in self.db.execute(f"PRAGMA table_info({table})")]
+            if "counter" not in columns:
+                with self.db:
+                    self.db.execute(f"ALTER TABLE {table} "
+                                    "ADD COLUMN counter TEXT NOT NULL DEFAULT ''")
 
     def setting(self, key: str, default: str) -> str:
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -213,13 +238,18 @@ class Database:
         return [dict(r) for r in rows]
 
     def save_printer(self, data: dict, printer_id: int | None = None) -> None:
-        fields = ("unit", "name", "model", "ip", "port", "community", "version")
+        fields = ("unit", "name", "model", "ip", "port", "community", "version", "counter")
+        data = {"counter": "", **data}
         values = [data[f] for f in fields]
         with self.db:
             if printer_id is None:
                 self.db.execute(f"INSERT INTO printers({','.join(fields)}) "
                                 f"VALUES({','.join('?' * len(fields))})", values)
             else:
+                # trocou de contador: o valor antigo não vale mais
+                self.db.execute("UPDATE printers SET pages=NULL, online=0, last_read=NULL, "
+                                "error='' WHERE id=? AND counter<>?",
+                                (printer_id, data["counter"]))
                 self.db.execute(f"UPDATE printers SET {','.join(f + '=?' for f in fields)} "
                                 "WHERE id=?", values + [printer_id])
 
@@ -227,7 +257,8 @@ class Database:
         with self.db:
             self.db.execute("DELETE FROM printers WHERE id=?", (printer_id,))
 
-    def record(self, printer_id: int, pages: int | None, error: str) -> None:
+    def record(self, printer_id: int, pages: int | None, error: str,
+               counter: str = "") -> None:
         now = datetime.now().isoformat(timespec="seconds")
         with self.db:
             if pages is None:
@@ -235,21 +266,24 @@ class Database:
                                 (error, printer_id))
                 return
             cur = self.db.execute("UPDATE printers SET pages=?, online=1, error='', "
-                                  "last_read=? WHERE id=?", (pages, now, printer_id))
+                                  "last_read=? WHERE id=? AND counter=?",
+                                  (pages, now, printer_id, counter))
             if cur.rowcount:  # a impressora pode ter sido excluída durante a leitura
-                self.db.execute("INSERT INTO readings(printer_id, taken_at, pages) "
-                                "VALUES(?,?,?)", (printer_id, now, pages))
+                self.db.execute("INSERT INTO readings(printer_id, taken_at, pages, counter) "
+                                "VALUES(?,?,?,?)", (printer_id, now, pages, counter))
 
     def report(self, start: str, end: str) -> list[dict]:
         """Páginas impressas entre as datas (AAAA-MM-DD), inclusive."""
         result = []
         for p in self.printers():
             before = self.db.execute(
-                "SELECT pages FROM readings WHERE printer_id=? AND date(taken_at)<? "
-                "ORDER BY id DESC LIMIT 1", (p["id"], start)).fetchone()
+                "SELECT pages FROM readings WHERE printer_id=? AND counter=? "
+                "AND date(taken_at)<? ORDER BY id DESC LIMIT 1",
+                (p["id"], p["counter"], start)).fetchone()
             inside = [r[0] for r in self.db.execute(
-                "SELECT pages FROM readings WHERE printer_id=? AND date(taken_at) "
-                "BETWEEN ? AND ? ORDER BY id", (p["id"], start, end))]
+                "SELECT pages FROM readings WHERE printer_id=? AND counter=? "
+                "AND date(taken_at) BETWEEN ? AND ? ORDER BY id",
+                (p["id"], p["counter"], start, end))]
             if not inside:
                 first = last = printed = None
             else:
@@ -262,7 +296,7 @@ class Database:
 
 
 class Poller(QThread):
-    result = Signal(int, object, str)
+    result = Signal(int, object, str, str)
 
     def __init__(self, printers: list[dict], timeout: float):
         super().__init__()
@@ -271,10 +305,10 @@ class Poller(QThread):
     def _read_one(self, p: dict):
         try:
             pages = read_page_count(p["ip"], p["community"], p["version"],
-                                    self.timeout, p["port"])
-            self.result.emit(p["id"], pages, "")
+                                    self.timeout, p["port"], p["counter"])
+            self.result.emit(p["id"], pages, "", p["counter"])
         except Exception as exc:  # uma impressora com defeito não derruba as outras
-            self.result.emit(p["id"], None, str(exc))
+            self.result.emit(p["id"], None, str(exc), p["counter"])
 
     def run(self):
         with ThreadPoolExecutor(max_workers=16) as pool:
@@ -430,13 +464,19 @@ class PrinterDialog(QDialog):
         self.version.addItems(["2c", "1"])
         self.version.setCurrentText(p.get("version", "2c"))
 
+        self.counter = QComboBox()
+        self.counter.setEditable(True)  # permite digitar outro OID
+        self.counter.addItems(list(COUNTERS))
+        self.counter.setCurrentText(counter_name(p.get("counter", "")))
+
         form = QFormLayout(self)
         for text, widget in (("Unidade *", self.unit), ("Impressora *", self.name),
                              ("Modelo", self.model), ("Endereço IP *", self.ip),
                              ("Porta SNMP", self.port), ("Community", self.community),
-                             ("Versão SNMP", self.version)):
+                             ("Versão SNMP", self.version), ("Contador", self.counter)):
             form.addRow(text, widget)
         form.addRow(button("Testar conexão", self.test))
+        form.addRow(button("Comparar contadores", self.compare))
         buttons = QDialogButtonBox()
         buttons.addButton("Salvar", QDialogButtonBox.AcceptRole)
         buttons.addButton("Cancelar", QDialogButtonBox.RejectRole)
@@ -448,14 +488,20 @@ class PrinterDialog(QDialog):
         return {"unit": self.unit.text().strip(), "name": self.name.text().strip(),
                 "model": self.model.text().strip(), "ip": self.ip.text().strip(),
                 "port": self.port.value(), "community": self.community.text(),
-                "version": self.version.currentText()}
+                "version": self.version.currentText(), "counter": self.counter_oid()}
+
+    def counter_oid(self) -> str:
+        text = self.counter.currentText().strip()
+        return COUNTERS.get(text, text.strip("."))
 
     def test(self):
         d = self.data()
         args = (d["ip"], d["community"], d["version"], self.timeout, d["port"])
+        if not self.valid_counter(d["counter"]):
+            return
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            pages, model, error = read_page_count(*args), read_model(*args), ""
+            pages, model, error = read_page_count(*args, d["counter"]), read_model(*args), ""
         except Exception as exc:
             pages, model, error = None, "", str(exc)
         finally:
@@ -467,8 +513,49 @@ class PrinterDialog(QDialog):
             self.model.setText(model)
         QMessageBox.information(self, "Conectado", f"Contador: {fmt(pages)} páginas\n{model}")
 
+    def valid_counter(self, oid: str) -> bool:
+        parts = oid.split(".")
+        ok = not oid or (len(parts) > 2 and all(x.isdecimal() for x in parts)
+                         and parts[0] in ("0", "1", "2") and int(parts[1]) < 40)
+        if not ok:
+            QMessageBox.warning(self, "Contador inválido",
+                                "Escolha um item da lista ou digite um OID numérico.")
+        return ok
+
+    def compare(self):
+        d = self.data()
+        found = {}
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            for name, oid in COUNTERS.items():
+                try:
+                    value = read_page_count(d["ip"], d["community"], d["version"],
+                                            self.timeout, d["port"], oid)
+                    found[f"{name}: {fmt(value)}"] = name
+                except Exception:
+                    if not oid:  # sem a leitura padrão, confirma se há comunicação
+                        snmp_request(d["ip"], OID_SYS_DESCR, d["community"], d["version"],
+                                     timeout=self.timeout, port=d["port"])
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Falha", str(exc))
+            return
+        QApplication.restoreOverrideCursor()
+        if not found:
+            QMessageBox.warning(self, "Nenhum contador",
+                                "A impressora não respondeu a nenhum contador conhecido.")
+            return
+        choice, ok = QInputDialog.getItem(
+            self, "Comparar contadores",
+            "Imprima a página de configuração da impressora\n"
+            "e escolha o valor igual ao total de impressões:", list(found), 0, False)
+        if ok:
+            self.counter.setCurrentText(found[choice])
+
     def accept(self):
         d = self.data()
+        if not self.valid_counter(d["counter"]):
+            return
         if not (d["unit"] and d["name"] and d["ip"]):
             QMessageBox.warning(self, "Campos obrigatórios", "Preencha Unidade, Impressora e IP.")
             return
@@ -637,6 +724,13 @@ class MainWindow(QMainWindow):
         self.date_from = QDateEdit(QDate(today.year(), today.month(), 1))
         self.date_to = QDateEdit(today)
         bar = QHBoxLayout()
+        self.unit_filter = QComboBox()
+        self.unit_filter.addItem("Todas as unidades", None)
+        self.unit_filter.setMinimumWidth(200)
+        self.unit_filter.currentIndexChanged.connect(lambda _: self.load_report())
+        bar.addWidget(label("Unidade"))
+        bar.addWidget(self.unit_filter)
+        bar.addSpacing(16)
         for text, edit in (("De", self.date_from), ("até", self.date_to)):
             edit.setCalendarPopup(True)
             edit.setDisplayFormat("dd/MM/yyyy")
@@ -744,8 +838,8 @@ class MainWindow(QMainWindow):
         self.poller.finished.connect(self.on_finished)
         self.poller.start()
 
-    def on_result(self, printer_id: int, pages, error: str):
-        self.db.record(printer_id, pages, error)
+    def on_result(self, printer_id: int, pages, error: str, counter: str):
+        self.db.record(printer_id, pages, error, counter)
         self.reload()
 
     def on_finished(self):
@@ -795,8 +889,10 @@ class MainWindow(QMainWindow):
             self.reload()
 
     def load_report(self):
-        self.report_rows = self.db.report(self.date_from.date().toString("yyyy-MM-dd"),
-                                          self.date_to.date().toString("yyyy-MM-dd"))
+        rows = self.db.report(self.date_from.date().toString("yyyy-MM-dd"),
+                              self.date_to.date().toString("yyyy-MM-dd"))
+        unit = self.update_units(rows)
+        self.report_rows = [r for r in rows if unit in (None, r["unit"])]
         self.report_table.setRowCount(len(self.report_rows))
         for row, r in enumerate(self.report_rows):
             values = [r["unit"], r["name"], fmt(r["first"]), fmt(r["last"]), fmt(r["printed"])]
@@ -805,8 +901,23 @@ class MainWindow(QMainWindow):
         total = sum(r["printed"] or 0 for r in self.report_rows)
         self.report_total.setText(f"Total no período: {fmt(total)} páginas")
 
+    def update_units(self, rows: list[dict]) -> str | None:
+        """Atualiza a lista de unidades mantendo a escolhida; devolve a escolhida."""
+        combo = self.unit_filter
+        selected = combo.currentData()
+        combo.blockSignals(True)
+        while combo.count() > 1:
+            combo.removeItem(1)
+        for unit in sorted({r["unit"] for r in rows}):
+            combo.addItem(unit, unit)
+        combo.setCurrentIndex(max(0, combo.findData(selected)))
+        combo.blockSignals(False)
+        return combo.currentData()
+
     def export_csv(self):
-        name = f"relatorio_{datetime.now():%Y-%m-%d}.csv"
+        unit = self.unit_filter.currentData()
+        slug = "".join(c if c.isalnum() else "_" for c in unit or "todas_as_unidades")
+        name = f"relatorio_{slug}_{datetime.now():%Y-%m-%d}.csv"
         path, _ = QFileDialog.getSaveFileName(self, "Exportar", str(Path.home() / name),
                                               "CSV (*.csv)")
         if not path:
@@ -820,11 +931,21 @@ class MainWindow(QMainWindow):
             with open(path, "w", newline="", encoding="utf-8-sig") as f:
                 out = csv.writer(f, delimiter=";")
                 out.writerow(["Período", self.date_from.text(), self.date_to.text()])
+                out.writerow(["Filtro", safe(self.unit_filter.currentText())])
                 out.writerow(["Unidade", "Impressora", "Modelo", "IP", "Contador inicial",
-                              "Contador final", "Impressas no período"])
+                              "Contador final", "Impressas no período", "Contador usado"])
                 for r in self.report_rows:
                     out.writerow([safe(r["unit"]), safe(r["name"]), safe(r["model"]),
-                                  safe(r["ip"]), r["first"], r["last"], r["printed"]])
+                                  safe(r["ip"]), r["first"], r["last"], r["printed"],
+                                  counter_name(r["counter"])])
+                totals: dict[str, int] = {}
+                for r in self.report_rows:
+                    totals[r["unit"]] = totals.get(r["unit"], 0) + (r["printed"] or 0)
+                out.writerow([])
+                out.writerow(["Unidade", "Total no período"])
+                for name_, total in totals.items():
+                    out.writerow([safe(name_), total])
+                out.writerow(["Total geral", sum(totals.values())])
         except OSError as exc:
             QMessageBox.warning(self, "Erro ao salvar", f"{exc}\nO arquivo está aberto no Excel?")
 
