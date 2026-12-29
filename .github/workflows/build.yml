@@ -18,7 +18,7 @@ jobs:
           python-version: "3.13"
       - run: pip install -r requirements.txt
       - name: Gerar .exe
-        run: pyinstaller --noconfirm --onefile --windowed --name ContadorImpressao contador_impressao.py
+        run: pyinstaller --noconfirm --onefile --windowed --icon icone_cix.ico --name ContadorImpressao contador_impressao.py
       - uses: actions/upload-artifact@v7
         with:
           name: ContadorImpressao-Windows
