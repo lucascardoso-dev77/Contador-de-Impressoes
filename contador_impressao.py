@@ -683,6 +683,18 @@ def cell(text: str, color: str | None = None, icon: str | None = None,
     return item
 
 
+def app_icon() -> QIcon:
+    """Ícone do sistema: símbolo ciX branco sobre o verde da marca."""
+    simbolo = "".join(p for p in re.findall(r"<path [^>]*/>", LOGO_SVG) if WHITE in p)
+    x, y, _, h = map(int, LOGO_VIEW.split())
+    corpo = (f'<rect width="256" height="256" rx="48" fill="{GREEN}"/>'
+             f'<g transform="translate(20 {128 - h * 108 / 401}) scale({216 / 401}) translate({-x} {-y})">{simbolo}</g>')
+    icone = QIcon()
+    for lado in (16, 24, 32, 48, 64, 128, 256):
+        icone.addPixmap(svg_pixmap(corpo, lado, lado, "0 0 256 256"))
+    return icone
+
+
 def brand_widget(width: int = 186) -> QLabel:
     """Logo oficial com descritivo, versão negativa (fundo verde)."""
     return picture(svg_pixmap(LOGO_SVG, width, round(width * LOGO_RATIO), LOGO_VIEW))
@@ -1267,6 +1279,7 @@ class MainWindow(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    app.setWindowIcon(app_icon())
     for fonte in FONTES:
         QFontDatabase.addApplicationFontFromData(QByteArray(base64.b64decode(fonte)))
     palette = QPalette()  # mantém o tema claro mesmo com o Windows no modo escuro
