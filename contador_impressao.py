@@ -23,7 +23,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QDate, QRectF, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from marca_cix import FONTES, LOGO_RATIO, LOGO_SVG, LOGO_VIEW
+from PySide6.QtGui import QColor, QFontDatabase, QIcon, QPainter, QPalette, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDateEdit, QDialog,
@@ -564,7 +565,10 @@ class Poller(QThread):
 
 
 # ====================================================================== VISUAL
-GREEN, ORANGE, RED = "#1ee07a", "#ff7a1a", "#ff5c5c"
+# Paleta principal do Brandbook CiX
+GREEN, ORANGE, WHITE = "#023D31", "#F05724", "#FFFFFF"
+WARM, COOL = "#E6E0DA", "#CCC7C2"
+RED, GRAY = ORANGE, "#5E6B67"  # offline e aguardando
 
 ICONS = {
     "home": '<path d="M3 11 12 3l9 8v10h-6v-6H9v6H3z" fill="C"/>',
@@ -587,46 +591,44 @@ def svg_pixmap(body: str, width: int, height: int, view="0 0 24 24") -> QPixmap:
     return pix
 
 
-def icon_pixmap(name: str, size=22, color="white") -> QPixmap:
+def icon_pixmap(name: str, size=22, color=ORANGE) -> QPixmap:
     return svg_pixmap(ICONS[name].replace('"C"', f'"{color}"'), size, size)
 
 
-PRINTER_ART = """
-<path d="M55 8h80l8 62H47z" fill="#eef2f1"/>
-<rect x="18" y="58" width="164" height="72" rx="8" fill="#232827" stroke="#48514e"/>
-<rect x="40" y="82" width="120" height="26" fill="#0b0d0d"/>
-<path d="M50 100h100l14 42H36z" fill="#e7ebea"/>
-<path d="M62 112h76M58 121h84M56 130h60" stroke="#8a918f" stroke-width="3"/>
-<circle cx="164" cy="71" r="5" fill="#1ee07a"/>
-"""
+# Elemento gráfico CiX: caixa preenchida, na vertical, apontando para a direita
+GRAFISMO = f'<path d="M0 0H62L122 66Q136 82 122 98L62 164H0Z" fill="{ORANGE}"/>'
 
 STYLE = f"""
-* {{ font-family: 'Segoe UI', 'Helvetica Neue', Arial; font-size: 14px; color: #eef3f1; }}
-QMainWindow, QDialog, QMessageBox {{ background: #0b0f0f; }}
-#sidebar {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #07100e, stop:0.55 #07100e,
-            stop:0.8 #0b3a27, stop:1 #07100e); border-right: 1px solid #14563a; }}
-#header {{ border-bottom: 1px solid #14563a; }}
-#footer {{ background: #07100e; border-top: 1px solid #14563a; }}
-#card {{ background: #141919; border: 1px solid #26332f; border-radius: 12px; }}
-#hero {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #101515, stop:0.7 #0f1b17,
-         stop:1 #0e6b42); border: 1px solid #1c8a57; border-radius: 12px; }}
-#title {{ font-size: 24px; font-weight: bold; }}
-#section {{ font-size: 17px; font-weight: bold; }}
-#total {{ font-size: 72px; font-weight: bold; color: {GREEN}; }}
-#muted {{ color: #a9b5b1; }}
-QPushButton {{ background: #16201d; border: 1px solid #1c8a57; border-radius: 6px; padding: 8px 16px; }}
-QPushButton:hover {{ background: #1b3a2d; }}
-QPushButton:disabled {{ color: #6b7773; border-color: #2c3834; }}
-QPushButton#nav {{ text-align: left; border: none; background: transparent; padding: 14px 18px;
-                   font-weight: 600; }}
-QPushButton#nav:checked {{ background: #12402d; border-left: 4px solid {ORANGE}; }}
-QTableWidget {{ background: transparent; border: none; gridline-color: #232d2a;
-                selection-background-color: #174a35; }}
-QTableWidget::item {{ padding: 4px 10px; border-bottom: 1px solid #232d2a; }}
+* {{ font-family: 'Poppins'; font-size: 13px; color: {GREEN}; }}
+QMainWindow, QDialog, QMessageBox {{ background: {WHITE}; }}
+#sidebar {{ background: {GREEN}; }}
+#sidebar QLabel {{ color: {WHITE}; font-weight: 300; }}
+#header {{ border-bottom: 1px solid {WARM}; }}
+#footer {{ border-top: 1px solid {WARM}; }}
+#card {{ background: {WHITE}; border: 1px solid {WARM}; border-radius: 12px; }}
+#hero {{ background: {WARM}; border-radius: 12px; }}
+#title {{ font-size: 24px; font-weight: 300; }}
+#section {{ font-size: 17px; font-weight: 400; }}
+#total {{ font-size: 68px; font-weight: 300; }}
+#muted {{ color: {GRAY}; font-weight: 300; }}
+QPushButton {{ background: {WHITE}; border: 1px solid {GREEN}; border-radius: 6px; padding: 7px 16px; }}
+QPushButton:hover {{ background: {WARM}; }}
+QPushButton:focus {{ border: 2px solid {ORANGE}; }}
+QPushButton#primary {{ background: {GREEN}; color: {WHITE}; }}
+QPushButton#primary:hover {{ border-color: {ORANGE}; }}
+QPushButton:disabled, QPushButton#primary:disabled {{ background: {WARM}; color: {GRAY}; border-color: {COOL}; }}
+QPushButton#nav {{ text-align: left; border: none; border-left: 4px solid transparent; border-radius: 0;
+    background: transparent; color: {WHITE}; padding: 13px 18px; }}
+QPushButton#nav:hover {{ background: #1B5045; }}
+QPushButton#nav:checked {{ background: #1B5045; border-left-color: {ORANGE}; font-weight: 600; }}
+QTableWidget {{ background: transparent; border: none; selection-background-color: {WARM};
+    selection-color: {GREEN}; }}
+QTableWidget::item {{ padding: 4px 10px; border-bottom: 1px solid {WARM}; }}
 QHeaderView {{ background: transparent; }}
-QHeaderView::section {{ background: #1f2625; border: none; padding: 9px 10px; font-weight: bold; }}
-QLineEdit, QSpinBox, QComboBox, QDateEdit {{ background: #101514; border: 1px solid #2f4039;
-    border-radius: 5px; padding: 6px 8px; min-height: 20px; }}
+QHeaderView::section {{ background: {WARM}; border: none; padding: 9px 10px; font-weight: 600; }}
+QLineEdit, QSpinBox, QComboBox, QDateEdit {{ background: {WHITE}; border: 1px solid {COOL};
+    border-radius: 5px; padding: 5px 8px; min-height: 22px; }}
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QDateEdit:focus {{ border-color: {ORANGE}; }}
 """
 
 
@@ -675,17 +677,15 @@ def cell(text: str, color: str | None = None, icon: str | None = None,
     if color:
         item.setForeground(QColor(color))
     if icon:
-        item.setIcon(QIcon(icon_pixmap(icon, 20, GREEN if icon == "pin" else "white")))
+        item.setIcon(QIcon(icon_pixmap(icon, 20, ORANGE if icon == "pin" else GREEN)))
     if center:
         item.setTextAlignment(Qt.AlignCenter)
     return item
 
 
-def brand_widget() -> QLabel:
-    """Logo oficial (embutido no fim deste arquivo), em versão para fundo escuro."""
-    pix = QPixmap()
-    pix.loadFromData(base64.b64decode(LOGO_PNG))
-    return picture(pix.scaledToWidth(190, Qt.SmoothTransformation))
+def brand_widget(width: int = 186) -> QLabel:
+    """Logo oficial com descritivo, versão negativa (fundo verde)."""
+    return picture(svg_pixmap(LOGO_SVG, width, round(width * LOGO_RATIO), LOGO_VIEW))
 
 
 # ====================================================================== JANELAS
@@ -908,7 +908,7 @@ class MainWindow(QMainWindow):
         for i, (text, icon) in enumerate((("Dashboard", "home"), ("Impressoras", "printer"),
                                           ("Relatórios", "report"), ("Configurações", "gear"),
                                           ("Sobre", "info"))):
-            b = QPushButton(QIcon(icon_pixmap(icon)), "  " + text, objectName="nav")
+            b = QPushButton(QIcon(icon_pixmap(icon, 22, WHITE)), "  " + text, objectName="nav")
             b.setCheckable(True)
             b.setIconSize(QSize(22, 22))
             b.setCursor(Qt.PointingHandCursor)
@@ -917,7 +917,7 @@ class MainWindow(QMainWindow):
         self.nav.button(0).setChecked(True)
         self.nav.idClicked.connect(self.pages.setCurrentIndex)
         lay.addStretch()
-        slogan = label("<i>Conectando<br>pessoas, simplificando<br>soluções.</i>")
+        slogan = label("Pra Cidades.<br>Pra Pessoas.<br>Pra Frente.")
         slogan.setContentsMargins(22, 0, 0, 0)
         lay.addWidget(slogan)
         return side
@@ -948,7 +948,7 @@ class MainWindow(QMainWindow):
         lay.addStretch()
         lay.addWidget(self.updated)
         lay.addSpacing(50)
-        lay.addWidget(label(f"&lt;/&gt;&nbsp; Desenvolvido por <b style='color:{GREEN}'>"
+        lay.addWidget(label(f"&lt;/&gt;&nbsp; Desenvolvido por <b style='color:{ORANGE}'>"
                             "Lucas Cardoso</b> | TIC UAI MOC"))
         lay.addStretch()
         return foot
@@ -979,25 +979,25 @@ class MainWindow(QMainWindow):
     def _dashboard(self):
         page, lay = self._page()
         hero = QFrame(objectName="hero")
-        hero.setFixedHeight(210)
+        hero.setFixedHeight(166)
         h = QHBoxLayout(hero)
-        h.setContentsMargins(20, 10, 30, 10)
-        h.addWidget(picture(svg_pixmap(PRINTER_ART, 220, 165, "0 0 200 150")))
-        h.addStretch()
-        h.addWidget(picture(icon_pixmap("report", 56)))
+        h.setContentsMargins(0, 1, 30, 1)
+        h.addWidget(picture(svg_pixmap(GRAFISMO, 136, 164, "0 0 136 164")))
+        h.addSpacing(30)
         box = QVBoxLayout()
+        box.setSpacing(0)
         box.addStretch()
-        box.addWidget(label("Total de Páginas Impressas", "title", Qt.AlignCenter))
-        self.total = label("0", "total", Qt.AlignCenter)
+        box.addWidget(label("Total de páginas impressas", "title"))
+        self.total = label("0", "total")
         box.addWidget(self.total)
         box.addStretch()
         h.addLayout(box)
         h.addStretch()
-        h.addWidget(brand_widget())
         lay.addWidget(hero)
         self.dash_table = make_table(["Unidade", "Impressora", "Modelo",
                                       "Total de Páginas", "Status"])
-        self.refresh_btn = button("⟳  Atualizar", self.refresh)
+        self.refresh_btn = button("Atualizar", self.refresh)
+        self.refresh_btn.setObjectName("primary")
         lay.addWidget(self._card("Impressoras Cadastradas", self.dash_table,
                                  self.refresh_btn), 1)
         return page
@@ -1092,7 +1092,7 @@ class MainWindow(QMainWindow):
             elif p["error"]:
                 status, color = "● Offline", RED
             else:
-                status, color = "● Aguardando", "#a9b5b1"
+                status, color = "● Aguardando", GRAY
             common = [cell(p["unit"], icon="pin"), cell(p["name"], icon="printer"),
                       cell(p["model"] or "")]
             st = cell(status, color, center=True)
@@ -1111,7 +1111,7 @@ class MainWindow(QMainWindow):
 
         self.total.setText(fmt(sum(p["pages"] or 0 for p in printers)))
         online = sum(p["online"] for p in printers)
-        color = GREEN if online else "#a9b5b1"
+        color = GREEN if online else GRAY
         self.conn.setText(f"<span style='color:{color}'>●</span> "
                           f"{online} de {len(printers)} online")
         last = max((p["last_read"] for p in printers if p["last_read"]), default=None)
@@ -1264,49 +1264,18 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
-LOGO_PNG = (
-    "iVBORw0KGgoAAAANSUhEUgAAAKIAAAAkCAYAAAAKG+HeAAAI4ElEQVR42u2cTWhc1xXHf1cUSiIbMmlIncGhFFEo"
-    "2kimSruQFw0qNpWRV6aklpG78IfcRWjBksxYpi3I00i1oRQS25ULlS07aWioY8kpcWPoQiqFFqyExiubGhImtmgj"
-    "U0vNyjpd6Lz06vq+9+6MnkZjeQ4MM/Peuefe9+7/ne8ZQ5VJRDYB24CvAH8xxlxzzueA5wJEfWqMuZPBWp4OYP3E"
-    "GDNHndYHiUiXiDyQ5TQjIs0WT7OI3JR0uisiTStYS7PKSKObCtg6rSMgzsds9qTD15HAa9MrK1jLVID8ZQ9JndaP"
-    "NoyjeTXJLn8aGB+ISE8Fa+kJ1Lgd9Z1bf0A8mALETYGmfEUmWkSaArVtHYTrFIhNSSawQgBHdD5wDTkReT1F1ryI"
-    "dNV3bH2D8ZVKNl5EjmWhwQJA/UBEDtZ3av0DMaf+2ZSa1MlAAOViQGzTlOtnuqmagCj5cH2X6hQC5MkUIHWtQBue"
-    "TgJynepUjo+X5GsmacPT9bv7aGx+s4i0aX6vQz83VSjroVe51ZCUHGCzZ0zbSgOdzO5nId8thbxIIX80he9dKeTl"
-    "ccHZF+IAw1KZrQfYCnwNeNZiWQT+KSJ/A/4ITASWwF4DnvfMd94YcyZkwcaYOyKyC5gCfA9DJ3DDOfbdGHHTQF81"
-    "b7gpli5IIX8YuG2BToAJUyzttFjPAc2PswbcJCLnA/J3bhmsJ0D23awqJAmlwEmPFp6MqZo01cQ9X9KQ7z7Olte4"
-    "Jgz4M9BYobxx4OU47Sgidx3NGtGwMeZIBWBsA644MheMMRucxoabzjXdAl5YrUYGKeR/C+y1Do2aYumAowF36Ncr"
-    "Hq1ppJAfBvpNsWSsMS4NmmLpuJ6/DHSlzDnmrOuqKZa21wIQG5xNfWMFIATYAwxUK/o0xvwd2A3MWoefcDTd0841"
-    "zQIvrSIIL+tmzwCjwMfAfo/Gy5li6R1gJHqA9POgfv+yCzo9P2Idu61zTikIp5VvRuf8tSNjr65nVHm3eXjWzkfU"
-    "jTsb43OVSwP6fqRKYLwmIvuAy9bDZT8Izzkg3KcAXi3qcv09Bco3Y3zGASnk+4FpUywNJPiWkebr1kNjpli6oJ/b"
-    "He12XAr5j4D9wAFLzMemWHre0ZK7HZ41DVb6gJYEvlvAe8B1YCPwDeB7tkZ1qE9ERo0xt6oExgkR6QV8aZgnrQBr"
-    "t9v/mLE2PKqg2emAaGuG04wD90yx9AN7TtVuaVH2RU+w1l4TGlG14Z4Enj7gDy6oROQk8MuYC2nQp/FIFa/lsxq4"
-    "n7dXO6hRYNsa/9/6PgH8zjq+EfhSisiFWglWGoDvJPiFw8aYEz7NpuZtlz5VPtpVxUi/TVNDPvqvda1nVrOrJjKV"
-    "ahbdqHg+ZXh7CginokDGmTOyAltMsXQhegFHgd5HKY/YlWCOhwNyej8BfgZsWKN0kxvpLwJ2IPKJ9bkJOCkiu40x"
-    "N1ZpSYPAkGqve8BTevzVhDFX1bTOA6/G+IrtHpBfVN5RDU7cOQcfJSC+EHPu9yGRpfpc19YQhG6k/5mjwT9VExTx"
-    "tAAXReTF1YicNag4rlFyM/Chx0e0Aw1MsbRdo1c78f6mE2hNAF905PxHxx+QQv4ScBx4BvgQKGpUbs/pAvycRtjU"
-    "QgI7jnpWYa4sE9pNmpR+qAvHk9CeiunWqf8WpYZ8xDiaq+X6tyZnfZH+JUdjz7FUDvSZurO1Ul2pciVn+FECYq6G"
-    "QfirGOd+Uf1Fl/4UI25HtWvNNQLC/rSmi2qTEZGbMYnsN4wx3y/jd8pPeE6/afthWZT4ROR14KWY0+8bY1rLLC8C"
-    "nDHG9FKnNdUwpxN+u9FWYfu/iMiDrH3EhLVGdDBh7OGUsceyTm5LIT8shXyvc7zXw9sphXyn/T1Jhqvh9NXtOdcb"
-    "vdsa0J7L5lU5Rz3nut3rIrnNbThJ4/quy2hX8+WYMdPGmK0Jm9sBvB2Th3xo7Eo0orbx/yKB5X3gxYSGiyblicuZ"
-    "LgI/DG1HC0k8u40MVvpls/W9m6VqyYQplnZKIX8daHUifdwcojXOpnt2slvXMaPyIlckB4w7sqY8rs6hKEeZULH5"
-    "vOkiUE4nMU0eDcaYCZY3DSxz6DUy7fBEogc1/xWbDM/yp6gpIAQ4lpSO0ZTOT1P85ddW+gs+a9N26GbvsfN/Ua3X"
-    "SnCPAwtWWfAZfW80xZJRGYecMdE4HJ6nosS3Ra3AiPK9w1LFxW3SaLd4jD4Ep3z5TodnyG7kVTmjFg+OnCueNSOF"
-    "/PUoWNmXcG9bgPfUVM9oO/6/WKrrNiRo0omMQNiTUDWx/dmQ+X7jeyIdMF6qtPpimbwxIGeZtBlgM8u7lBqtkt2G"
-    "OA1qVU9GoofeMmljagq7gfssdda0e3KWAyQ3aQB8YMn6uS+6dlrGDjpme5s2bhxwrmHQWfOoZ82tDVHTgCaGk6hR"
-    "QdmSEm3PAj/K6t8hVBOmzTcY2Bwxp1pxMQWMb1cIxi38v91q3Hq1ekqBC1bjQUiifMAC+1dj5tnsGfpXwpspotdQ"
-    "aDnT00Th7Rqy1rzft2Z7g38cAMY0WsyqzUoDpbMJkW5EfeV0+ejaBgIeupPl/u+NddMHI/NjmedDTpdO4+fujyfQ"
-    "iMv9qXn9wPK/YudRuh+4duPIGkzRpD7alpCzjNY84lnzYINdN9Z0TaXO+izwrSxMsgYWVwJAeMYYc66CtrETGriQ"
-    "4pJcrDDhPRSBS0E3DpywzwMzlvkdTwp41Kz1R1rU0kannA0fZ6nZoRy6avmK9txDZcoZA1q1O92W0++sud+K5qN7"
-    "c7jBs0m9LHXkTJcBwGHg6xlpwmbgrQAQzqYEH2m0L6ANqgV4q5yOcxtc9oZGfqDlF25xounrMb9lkQhwji+5w+Hp"
-    "t4OhMta7Xfe6y5JVdsOE9kfOAHsT5ETthqece5MzAaDoBL6ttjy6EXeAf6jWmgptHlC/60nPqRu2eQ3UQgsZ/FFn"
-    "joA/6qykwVc14karTSt0nJve6U2SUek8MbJ6gfsx/l+51z7nNF1kt+b6PyFQjRLcR4/T75lDas1xUWed6pQ5/Q/N"
-    "J3zhAsrgBgAAAABJRU5ErkJggg=="
-)
-
-
 def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    for fonte in FONTES:
+        QFontDatabase.addApplicationFontFromData(QByteArray(base64.b64decode(fonte)))
+    palette = QPalette()  # mantém o tema claro mesmo com o Windows no modo escuro
+    for role, color in ((QPalette.Window, WHITE), (QPalette.Base, WHITE), (QPalette.Button, WHITE),
+                        (QPalette.Text, GREEN), (QPalette.WindowText, GREEN),
+                        (QPalette.ButtonText, GREEN), (QPalette.Highlight, GREEN),
+                        (QPalette.HighlightedText, WHITE)):
+        palette.setColor(role, QColor(color))
+    app.setPalette(palette)
     app.setStyleSheet(STYLE)
     window = MainWindow(Database(data_dir() / "contador.db"))
     window.show()
