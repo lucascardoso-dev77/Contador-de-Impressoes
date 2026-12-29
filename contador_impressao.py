@@ -7,13 +7,19 @@ from __future__ import annotations
 
 import base64
 import csv
+import http.client
 import os
 import random
+import re
 import socket
 import sqlite3
+import ssl
 import sys
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QDate, QRectF, QSize, Qt, QThread, QTimer, Signal
@@ -22,7 +28,7 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDateEdit, QDialog,
     QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
-    QInputDialog,
+    QInputDialog, QProgressDialog,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QSpinBox,
     QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -39,7 +45,10 @@ COUNTERS = {  # nome na tela -> OID ("" = padrão)
     "HP - total de páginas": _HP + ".5.0",
     "HP - páginas preto e branco": _HP + ".6.0",
     "HP - páginas coloridas": _HP + ".7.0",
+    "HP web - Página de uso (impressões)": "web:impressoes",
+    "HP web - Página de uso (equivalente A4)": "web:equivalente",
 }
+HP_USAGE_PATH = "/hp/device/InternalPages/Index?id=UsagePage"
 
 
 def counter_name(oid: str) -> str:
@@ -159,8 +168,215 @@ def _parse_response(data: bytes, req_id: int):
     return _decode_oid(oid_raw), value
 
 
+class _IdText(HTMLParser):
+    """Guarda o texto de cada elemento que tem id."""
+
+    def __init__(self):
+        super().__init__()
+        self.values: dict[str, str] = {}
+        self._current = None
+
+    def handle_starttag(self, tag, attrs):
+        self._current = dict(attrs).get("id") or self._current
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th", "tr", "table", "div"):
+            self._current = None
+
+    def handle_data(self, data):
+        if self._current and data.strip():
+            self.values[self._current] = self.values.get(self._current, "") + data.strip()
+
+
+def parse_hp_usage(html: str, kind: str) -> int:
+    parser = _IdText()
+    parser.feed(html)
+    if kind == "equivalente":
+        texts = [parser.values.get("UsagePage.EquivalentImpressionsTable.Total.Total")]
+    else:  # soma impressão, cópia etc. (cada seção tem o seu total)
+        pattern = re.compile(r"UsagePage\.ImpressionsByMediaSizeTable\.\w+\.TotalTotal")
+        texts = [v for k, v in parser.values.items() if pattern.fullmatch(k)]
+    # a HP escreve 65,741.4 (vírgula separa milhar)
+    if not texts or not all(t and re.fullmatch(r"\d[\d,]*(\.\d+)?", t) for t in texts):
+        raise SnmpError("a Página de uso não mostrou o total (pode exigir login)")
+    return round(sum(float(t.replace(",", "")) for t in texts))
+
+
+class _Forms(HTMLParser):
+    """Lê os formulários da página e o valor inicial de cada campo."""
+
+    def __init__(self):
+        super().__init__()
+        self.forms: list[dict] = []
+        self._form = None
+        self._select = None
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: v or "" for k, v in attrs}
+        if tag == "form":
+            self._form = {"action": a.get("action", ""), "fields": {},
+                          "password": None, "submit": False}
+            self.forms.append(self._form)
+            return
+        form = self._form
+        if form is None:
+            return
+        name, kind = a.get("name"), a.get("type", "text").lower()
+        if tag == "select":
+            self._select = name
+        elif tag == "option" and self._select:
+            # fica a opção marcada; se houver a de administrador, ela vence
+            value = a.get("value", "")
+            current = form["fields"].get(self._select)
+            if (current is None or "selected" in a or "admin" in value.lower()) \
+                    and "admin" not in (current or "").lower():
+                form["fields"][self._select] = value
+        elif tag in ("input", "button") and name:
+            if tag == "button" or kind in ("submit", "image"):
+                if not form["submit"] and kind not in ("button", "reset"):
+                    form["fields"][name], form["submit"] = a.get("value", ""), True
+            elif kind == "password":
+                form["password"] = name
+            elif kind in ("checkbox", "radio"):
+                if "checked" in a:
+                    form["fields"][name] = a.get("value", "on")
+            elif kind not in ("button", "reset"):
+                form["fields"][name] = a.get("value", "")
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self._form = None
+        elif tag == "select":
+            self._select = None
+
+
+class _SameHost(urllib.request.HTTPRedirectHandler):
+    """Não deixa a impressora redirecionar para outro endereço nem sair do HTTPS."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if old.hostname != new.hostname or (old.scheme == "https" and new.scheme != "https"):
+            raise SnmpError("a impressora tentou redirecionar para outro endereço")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+# senhas recusadas: não insiste sozinho, para não bloquear a conta na impressora
+REFUSED: set[tuple[str, str]] = set()
+
+
+def read_hp_web(ip: str, kind: str, timeout: float, password: str = "") -> int:
+    # Impressoras usam certificado próprio, por isso ele não é validado.
+    # Use somente na rede interna. A senha só é enviada por HTTPS.
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),  # impressora é local: ignora o proxy
+        urllib.request.HTTPSHandler(context=context),
+        urllib.request.HTTPCookieProcessor(), _SameHost())
+
+    def fetch(url, data=None):
+        with opener.open(url, data, timeout=max(timeout, 10)) as response:
+            return response.geturl(), response.read(2_000_000).decode("utf-8", "replace")
+
+    error = None
+    for scheme in ("https",) if password else ("https", "http"):
+        base = f"{scheme}://{ip}"
+        try:
+            url, html = fetch(base + HP_USAGE_PATH)
+            try:
+                return parse_hp_usage(html, kind)
+            except SnmpError:
+                if not password:
+                    raise SnmpError("a Página de uso pede login: informe a senha da impressora")
+            return _login_and_read(fetch, base, url, html, ip, kind, password)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            error = exc
+    raise SnmpError(f"não abriu a página web da impressora: {error}")
+
+
+def _login_and_read(fetch, base, url, html, ip, kind, password) -> int:
+    if (ip, password) in REFUSED:
+        raise SnmpError("senha recusada antes: confira a senha e use Testar conexão")
+
+    def login_form(page):
+        parser = _Forms()
+        parser.feed(page)
+        return next((f for f in parser.forms if f["password"]), None)
+
+    form = login_form(html)
+    if not form:
+        url, html = fetch(base + "/hp/device/SignIn/Index")
+        form = login_form(html)
+    if not form:
+        raise SnmpError("não encontrei o formulário de login desta impressora")
+    target = urllib.parse.urljoin(url, form["action"])
+    dest, origin = urllib.parse.urlsplit(target), urllib.parse.urlsplit(base)
+    if dest.scheme != "https" or dest.netloc.split(":")[0] != origin.netloc.split(":")[0]:
+        raise SnmpError("o formulário de login aponta para outro endereço; senha não enviada")
+    fields = {**form["fields"], form["password"]: password}
+    fetch(target, urllib.parse.urlencode(fields).encode())
+    _, html = fetch(base + HP_USAGE_PATH)
+    try:
+        return parse_hp_usage(html, kind)
+    except SnmpError:
+        REFUSED.add((ip, password))
+        names = ", ".join(n for n in fields if "token" not in n.lower())
+        raise SnmpError(f"o login não funcionou (confira a senha). Campos enviados: {names}")
+
+
+# ================================================================ SENHAS
+_session_passwords: dict[str, str] = {}
+
+
+def _dpapi(data: bytes, protect: bool) -> bytes:
+    """Criptografia do Windows: só o mesmo usuário, no mesmo PC, consegue abrir."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_char))]
+
+    buffer = ctypes.create_string_buffer(data, len(data))
+    source, result = Blob(len(data), buffer), Blob()
+    crypt = ctypes.WinDLL("crypt32", use_last_error=True)
+    function = crypt.CryptProtectData if protect else crypt.CryptUnprotectData
+    if not function(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        free = ctypes.WinDLL("kernel32").LocalFree
+        free.argtypes = [ctypes.c_void_p]
+        free(result.data)
+
+
+def protect_password(password: str) -> str:
+    if not password:
+        return ""
+    if sys.platform == "win32":
+        try:
+            return "dpapi:" + base64.b64encode(_dpapi(password.encode(), True)).decode()
+        except OSError:
+            pass  # sem criptografia disponível: guarda só enquanto o programa está aberto
+    key = f"mem:{len(_session_passwords)}"  # fora do Windows nada vai para o disco
+    _session_passwords[key] = password
+    return key
+
+
+def reveal_password(secret: str) -> str:
+    try:
+        if secret.startswith("dpapi:"):
+            return _dpapi(base64.b64decode(secret[6:]), False).decode()
+    except (OSError, ValueError):
+        return ""  # banco copiado de outro PC ou usuário
+    return _session_passwords.get(secret, "")
+
+
 def read_page_count(ip, community="public", version="2c", timeout=2.0, port=161,
-                    counter="") -> int:
+                    counter="", password="") -> int:
+    if counter.startswith("web:"):
+        return read_hp_web(ip, counter[4:], timeout, password)
     if counter:  # contador escolhido pelo usuário: nunca cai no padrão em silêncio
         oid, value = snmp_request(ip, counter, community, version,
                                   timeout=timeout, port=port)
@@ -172,6 +388,33 @@ def read_page_count(ip, community="public", version="2c", timeout=2.0, port=161,
     if not oid.startswith(OID_PAGE_COUNT + ".") or not isinstance(value, int):
         raise SnmpError("a impressora não informa o contador (Printer-MIB)")
     return value
+
+
+HP_TREE = "1.3.6.1.4.1.11.2.3.9.4.2"
+
+
+def find_counters(ip, target: int, community="public", version="2c", timeout=2.0,
+                  port=161, progress=lambda n: True, margin=200) -> list[tuple[str, int]]:
+    """Percorre os dados HP e devolve os (OID, valor) próximos do número informado."""
+    found, oid = [], HP_TREE
+    for count in range(30000):
+        if count % 50 == 0 and not progress(count):
+            break
+        try:
+            next_oid, value = snmp_request(ip, oid, community, version, next_=True,
+                                           timeout=timeout, port=port)
+        except SnmpError:
+            if count == 0 or not found:
+                raise
+            break  # fica com o que já encontrou
+        if not next_oid.startswith(HP_TREE + ".") or next_oid == oid:
+            break
+        oid = next_oid
+        if isinstance(value, str) and value.isdecimal():
+            value = int(value)
+        if isinstance(value, int) and abs(value - target) <= margin:
+            found.append((oid, value))
+    return sorted(found, key=lambda item: abs(item[1] - target))
 
 
 def read_model(ip, community="public", version="2c", timeout=2.0, port=161) -> str:
@@ -224,6 +467,9 @@ class Database:
                 with self.db:
                     self.db.execute(f"ALTER TABLE {table} "
                                     "ADD COLUMN counter TEXT NOT NULL DEFAULT ''")
+        if "secret" not in [r[1] for r in self.db.execute("PRAGMA table_info(printers)")]:
+            with self.db:
+                self.db.execute("ALTER TABLE printers ADD COLUMN secret TEXT NOT NULL DEFAULT ''")
 
     def setting(self, key: str, default: str) -> str:
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -238,8 +484,9 @@ class Database:
         return [dict(r) for r in rows]
 
     def save_printer(self, data: dict, printer_id: int | None = None) -> None:
-        fields = ("unit", "name", "model", "ip", "port", "community", "version", "counter")
-        data = {"counter": "", **data}
+        fields = ("unit", "name", "model", "ip", "port", "community", "version", "counter",
+                  "secret")
+        data = {"counter": "", "secret": "", **data}
         values = [data[f] for f in fields]
         with self.db:
             if printer_id is None:
@@ -305,7 +552,8 @@ class Poller(QThread):
     def _read_one(self, p: dict):
         try:
             pages = read_page_count(p["ip"], p["community"], p["version"],
-                                    self.timeout, p["port"], p["counter"])
+                                    self.timeout, p["port"], p["counter"],
+                                    reveal_password(p["secret"]))
             self.result.emit(p["id"], pages, "", p["counter"])
         except Exception as exc:  # uma impressora com defeito não derruba as outras
             self.result.emit(p["id"], None, str(exc), p["counter"])
@@ -469,14 +717,20 @@ class PrinterDialog(QDialog):
         self.counter.addItems(list(COUNTERS))
         self.counter.setCurrentText(counter_name(p.get("counter", "")))
 
+        self.password = QLineEdit(reveal_password(p.get("secret", "")))
+        self.password.setEchoMode(QLineEdit.Password)
+        self.password.setPlaceholderText("Só para HP web que pede login")
+
         form = QFormLayout(self)
         for text, widget in (("Unidade *", self.unit), ("Impressora *", self.name),
                              ("Modelo", self.model), ("Endereço IP *", self.ip),
                              ("Porta SNMP", self.port), ("Community", self.community),
-                             ("Versão SNMP", self.version), ("Contador", self.counter)):
+                             ("Versão SNMP", self.version), ("Contador", self.counter),
+                             ("Senha da página web", self.password)):
             form.addRow(text, widget)
         form.addRow(button("Testar conexão", self.test))
         form.addRow(button("Comparar contadores", self.compare))
+        form.addRow(button("Procurar pelo número (HP)", self.search))
         buttons = QDialogButtonBox()
         buttons.addButton("Salvar", QDialogButtonBox.AcceptRole)
         buttons.addButton("Cancelar", QDialogButtonBox.RejectRole)
@@ -488,7 +742,8 @@ class PrinterDialog(QDialog):
         return {"unit": self.unit.text().strip(), "name": self.name.text().strip(),
                 "model": self.model.text().strip(), "ip": self.ip.text().strip(),
                 "port": self.port.value(), "community": self.community.text(),
-                "version": self.version.currentText(), "counter": self.counter_oid()}
+                "version": self.version.currentText(), "counter": self.counter_oid(),
+                "secret": protect_password(self.password.text())}
 
     def counter_oid(self) -> str:
         text = self.counter.currentText().strip()
@@ -499,9 +754,11 @@ class PrinterDialog(QDialog):
         args = (d["ip"], d["community"], d["version"], self.timeout, d["port"])
         if not self.valid_counter(d["counter"]):
             return
+        REFUSED.clear()  # teste pedido pelo usuário: tenta de novo
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            pages, model, error = read_page_count(*args, d["counter"]), read_model(*args), ""
+            pages = read_page_count(*args, d["counter"], self.password.text())
+            model, error = read_model(*args), ""
         except Exception as exc:
             pages, model, error = None, "", str(exc)
         finally:
@@ -515,7 +772,7 @@ class PrinterDialog(QDialog):
 
     def valid_counter(self, oid: str) -> bool:
         parts = oid.split(".")
-        ok = not oid or (len(parts) > 2 and all(x.isdecimal() for x in parts)
+        ok = not oid or oid in COUNTERS.values() or (len(parts) > 2 and all(x.isdecimal() for x in parts)
                          and parts[0] in ("0", "1", "2") and int(parts[1]) < 40)
         if not ok:
             QMessageBox.warning(self, "Contador inválido",
@@ -525,12 +782,14 @@ class PrinterDialog(QDialog):
     def compare(self):
         d = self.data()
         found = {}
+        REFUSED.clear()
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             for name, oid in COUNTERS.items():
                 try:
                     value = read_page_count(d["ip"], d["community"], d["version"],
-                                            self.timeout, d["port"], oid)
+                                            self.timeout, d["port"], oid,
+                                            self.password.text())
                     found[f"{name}: {fmt(value)}"] = name
                 except Exception:
                     if not oid:  # sem a leitura padrão, confirma se há comunicação
@@ -551,6 +810,42 @@ class PrinterDialog(QDialog):
             "e escolha o valor igual ao total de impressões:", list(found), 0, False)
         if ok:
             self.counter.setCurrentText(found[choice])
+
+    def search(self):
+        d = self.data()
+        target, ok = QInputDialog.getInt(
+            self, "Procurar pelo número",
+            "Total de impressões que aparece AGORA na Página de uso:", 0, 0, 2_000_000_000)
+        if not ok or not target:
+            return
+        bar = QProgressDialog("Procurando...", "Parar", 0, 0, self)
+        bar.setWindowModality(Qt.WindowModal)
+        bar.setMinimumDuration(0)
+        bar.show()
+
+        def progress(count):
+            bar.setLabelText(f"Procurando... {count} itens lidos")
+            QApplication.processEvents()
+            return not bar.wasCanceled()
+
+        try:
+            found = find_counters(d["ip"], target, d["community"], d["version"],
+                                  self.timeout, d["port"], progress)
+        except SnmpError as exc:
+            QMessageBox.warning(self, "Falha", str(exc))
+            return
+        finally:
+            bar.close()
+        if not found:
+            QMessageBox.warning(self, "Nada encontrado",
+                                "Nenhum contador SNMP está próximo desse número.")
+            return
+        options = [f"{fmt(value)}   ({oid})" for oid, value in found[:30]]
+        choice, ok = QInputDialog.getItem(self, "Contadores encontrados",
+                                          "Escolha o valor mais próximo da tela:",
+                                          options, 0, False)
+        if ok:
+            self.counter.setCurrentText(found[options.index(choice)][0])
 
     def accept(self):
         d = self.data()
